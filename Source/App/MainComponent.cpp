@@ -49,7 +49,7 @@ void drawTrackedText (juce::Graphics& g, const juce::String& text, juce::Rectang
     const auto font = g.getCurrentFont();
     float width = 0.0f;
     for (int i = 0; i < text.length(); ++i)
-        width += font.getStringWidthFloat (text.substring (i, i + 1)) + (i > 0 ? tracking : 0.0f);
+        width += juce::GlyphArrangement::getStringWidth (font, text.substring (i, i + 1)) + (i > 0 ? tracking : 0.0f);
     float x = (float) r.getX();
     if (just.getFlags() & juce::Justification::horizontallyCentred) x += ((float) r.getWidth() - width) * 0.5f;
     else if (just.getFlags() & juce::Justification::right) x += (float) r.getWidth() - width;
@@ -58,7 +58,7 @@ void drawTrackedText (juce::Graphics& g, const juce::String& text, juce::Rectang
     {
         const auto ch = text.substring (i, i + 1);
         g.drawSingleLineText (ch, juce::roundToInt (x), juce::roundToInt (baseline));
-        x += font.getStringWidthFloat (ch) + tracking;
+        x += juce::GlyphArrangement::getStringWidth (font, ch) + tracking;
     }
 }
 
