@@ -1,0 +1,45 @@
+name: Build NuFinish (macOS)
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - name: Check out NuFinish
+        uses: actions/checkout@v4
+        with:
+          path: NuFinish
+
+      - name: Clone JUCE beside the project
+        run: git clone --depth 1 https://github.com/juce-framework/JUCE JUCE
+
+      # House packaging lesson (same as the Windows build): the Build
+      # step runs INSIDE the NuFinish folder so artefact paths resolve
+      # the same way they do locally. Xcode is the multi-config
+      # generator here, mirroring the Visual Studio choice on Windows,
+      # so the artefact lands in NuFinish_artefacts/Release/ just like
+      # the .exe does. The build is a universal binary (Apple Silicon +
+      # Intel) with a macOS 11 floor, so the private tester build runs
+      # on any modern Mac.
+      - name: Configure
+        working-directory: NuFinish
+        run: cmake -S . -B build-macos -G Xcode -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0
+
+      - name: Build
+        working-directory: NuFinish
+        run: cmake --build build-macos --config Release --target NuFinish
+
+      # Zip the .app bundle with ditto (Apple's own tool — it preserves
+      # the bundle exactly) so the app survives artifact upload and
+      # download in one piece.
+      - name: Zip the app
+        run: ditto -c -k --sequesterRsrc --keepParent NuFinish/build-macos/NuFinish_artefacts/Release/NuFinish.app NuFinish-Mac.zip
+
+      - name: Upload artefact
+        uses: actions/upload-artifact@v4
+        with:
+          name: NuFinish-Mac
+          path: NuFinish-Mac.zip
