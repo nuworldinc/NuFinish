@@ -1,0 +1,34 @@
+NuFinish for Mac — private tester build
+How to install it and open it the first time
+
+This is a private test build, made just for you. It is not signed with
+an Apple Developer certificate yet, so your Mac will warn you the
+first time you open it. That warning is expected — follow the steps
+below once, and after that it opens like any other app.
+
+1. Unzip the file
+   Double-click NuFinish-Mac.zip. You will get the NuFinish app
+   (NuFinish.app).
+
+2. Put it where you like
+   Drag NuFinish.app into your Applications folder — or just leave it
+   where it is. It runs fine either way.
+
+3. Open it the FIRST time this way (important)
+   Do NOT double-click it the first time. Instead:
+   - Right-click (or Control-click) on NuFinish.app
+   - Choose "Open" from the menu that pops up
+   - A warning box appears — click "Open" in that box too
+
+4. If your Mac still won't open it
+   Newer Macs sometimes hide the "Open" button in step 3. Then do this:
+   - Open System Settings, go to "Privacy & Security"
+   - Scroll down — you will see a note saying NuFinish was blocked
+   - Click "Open Anyway", then confirm "Open" if it asks again
+
+5. After the first time
+   NuFinish opens with a normal double-click from then on. Your songs
+   never leave your computer — everything runs on your Mac, offline.
+
+If anything looks wrong, tell Sonny what the screen said and we will
+walk you through it.
