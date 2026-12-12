@@ -8,6 +8,9 @@
                          ("Duke is shaping..." — Duke's pass is a
                          named stage of the flow).
       result.png       — after a completed master, both exports listed.
+      playing.png      — the same result state mid-playback: the one
+                         player showing STOP + MASTER selected, the
+                         playhead line on your track's waveform.
       duke-result.png  — result state after mastering a track with a
                          KNOWN defect (a harsh presence boost), showing
                          Duke's announced move list + UNDO DUKE.
@@ -113,6 +116,13 @@ int main (int argc, char* argv[])
     if (! comp.runMasterSync()) { std::printf ("master FAILED\n"); ++failures; }
     if (! snap (comp, outDir.getChildFile ("result.png"))) { std::printf ("result shot FAILED\n"); ++failures; }
     else std::printf ("result.png OK\n");
+
+    // Mid-playback: the player (set to MASTER by the completed
+    // pass) started at 35% — the playhead line rides your track's
+    // waveform, and the player shows STOP with MASTER selected.
+    comp.playAtFractionForShot (0.35);
+    if (! snap (comp, outDir.getChildFile ("playing.png"))) { std::printf ("playing shot FAILED\n"); ++failures; }
+    else std::printf ("playing.png OK\n");
 
     // Duke result: a fresh component, a user track with a KNOWN harsh
     // defect, and a reference cut from the same (also harsh) material —
