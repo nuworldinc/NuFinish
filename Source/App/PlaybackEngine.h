@@ -18,6 +18,15 @@ public:
     void play();
     void stop();
     bool isPlaying() const { return playing.load(); }
+    /** Playhead position/length in samples — the face draws the
+        playhead line from these, and a source switch restarts the
+        new source at the position the old one had reached. */
+    int getPositionSamples() const { return position.load(); }
+    int getLengthSamples() const { return buffer.getNumSamples(); }
+    void setPositionSamples (int newPosition)
+    {
+        position = juce::jlimit (0, buffer.getNumSamples(), newPosition);
+    }
     /** Identity of the current buffer, so the UI can show which
         source the stop button belongs to. */
     void setTag (int t) { tag = t; }

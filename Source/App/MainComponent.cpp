@@ -176,6 +176,42 @@ void drawPill (juce::Graphics& g, juce::Rectangle<int> r, const juce::String& la
                                  : dimmed ? PillStyle::dimmed : PillStyle::dark, font);
 }
 
+// A transport pill: the standard pill body, with the play/stop icon
+// drawn as a path next to the word — a path, not a font glyph, so
+// the triangle renders identically on every platform. Lit while
+// its source is playing (the button is then the STOP button).
+void drawPlayButton (juce::Graphics& g, juce::Rectangle<int> r, const juce::String& label,
+                     bool enabled, bool playing)
+{
+    const auto style = ! enabled ? PillStyle::dimmed
+                       : playing ? PillStyle::lit : PillStyle::dark;
+    drawPillStyled (g, r, "", style, sans (22.0f, true));
+    const auto ink = style == PillStyle::lit     ? juce::Colour (0xff2a1d05)
+                     : style == PillStyle::dimmed ? kDim.withAlpha (0.55f)
+                                                  : kCream;
+    const auto font = sans (22.0f, true);
+    const juce::String word = playing ? "STOP" : label;
+    const float iconW = playing ? 13.0f : 14.0f, gap = 9.0f;
+    const float textW = juce::GlyphArrangement::getStringWidth (font, word);
+    const float ix = (float) r.getCentreX() - (iconW + gap + textW) * 0.5f;
+    const float cy = (float) r.getCentreY();
+    g.setColour (ink);
+    if (playing)
+    {
+        g.fillRect (juce::Rectangle<float> (ix, cy - 6.5f, 13.0f, 13.0f));
+    }
+    else
+    {
+        juce::Path tri;
+        tri.addTriangle (ix, cy - 8.0f, ix, cy + 8.0f, ix + 14.0f, cy);
+        g.fillPath (tri);
+    }
+    g.setFont (font);
+    const int textX = (int) (ix + iconW + gap);
+    g.drawText (word, juce::Rectangle<int> (textX, r.getY(), r.getRight() - textX, r.getHeight()),
+                juce::Justification::centredLeft, false);
+}
+
 void drawChip (juce::Graphics& g, juce::Rectangle<int> r, const juce::String& text)
 {
     g.setColour (juce::Colour (0xff14181f));
@@ -226,6 +262,15 @@ void MainComponent::timerCallback()
 {
     finishLoadIfReady();
     finishMasterIfReady();
+    // While the player runs, repaint at 30 Hz so the playhead line
+    // rides the waveform smoothly; the standing 8 Hz is plenty for
+    // everything else the timer polls.
+    const bool playing = player.isPlaying();
+    if (playing != fastRepaint)
+    {
+        fastRepaint = playing;
+        startTimerHz (playing ? 30 : 8);
+    }
     repaint();
 }
 
@@ -273,7 +318,7 @@ void MainComponent::finishLoadIfReady()
         computePeaks (slot, slotPeaks, slotRms);
         result = {};           // a new track invalidates any old master
         dukeSelected = false;
-        abMasterSide = true;   // standing A/B choice, as in the approved still
+        playerSource = 1;      // back to the pre-master default: ORIGINAL
     }
     if (userTrack.isValid() && refTrack.isValid())
     {
@@ -344,6 +389,7 @@ void MainComponent::startMaster()
     if (masterPending || ! hasBothTracks()) return;
     masterPending = true;
     masterProgress = 0.0;
+    saveMessage.clear();
     {
         const juce::ScopedLock sl (stageLock);
         masterStageText = "Reading the reference...";
@@ -371,9 +417,18 @@ void MainComponent::finishMasterIfReady()
     masterProgress = 1.0;
     if (result.ok)
     {
-        writeResultsToDisk();
+        const bool wrote = writeResultsToDisk();
         dukeSelected = result.duke.listened || result.duke.applied();
-        abMasterSide = true;   // spec: A/B flips live to MASTER on completion
+        playerSource = 2;   // spec: the player flips live to MASTER on completion
+        if (wrote)
+        {
+            // The moment a master lands, open the folder it landed
+            // in, so the user SEES the two files sitting there —
+            // proof on screen, not a line in a manual. (Only here:
+            // the undo flow's intermediate write and the shot seam
+            // never pop the folder.)
+            streamingOutFile.getParentDirectory().startAsProcess();
+        }
     }
     repaint();
 }
@@ -382,7 +437,7 @@ bool MainComponent::runMasterSync()
 {
     if (! hasBothTracks()) return false;
     result = nufinish::masterTrack (userTrack.audio, userTrack.sampleRate, userAn, refAn, strength);
-    if (result.ok) { writeResultsToDisk(); dukeSelected = result.duke.listened || result.duke.applied(); abMasterSide = true; }
+    if (result.ok) { writeResultsToDisk(); dukeSelected = result.duke.listened || result.duke.applied(); playerSource = 2; }
     repaint();
     return result.ok;
 }
@@ -402,66 +457,117 @@ bool MainComponent::performUndoDuke()
     if (! nufinish::undoDuke (result)) return false;
     writeResultsToDisk();   // exports on disk become the pre-Duke versions
     dukeSelected = false;
+    saveMessage.clear();    // any earlier "Saved:" line named the pre-undo master
     repaint();
     return true;
 }
 
-void MainComponent::writeResultsToDisk()
+bool MainComponent::writeResultsToDisk()
 {
     auto dir = userTrack.file.getParentDirectory().getChildFile ("NuFinish Masters");
     dir.createDirectory();
     const auto base = userTrack.file.getFileNameWithoutExtension();
     streamingOutFile = dir.getChildFile (base + " (Streaming Master).wav");
     cdOutFile        = dir.getChildFile (base + " (CD Master).wav");
-    io.writeWav (streamingOutFile, result.streaming, result.streamingRate, 24);
-    io.writeWav (cdOutFile, result.cd, nufinish::MasterTargets::cdSampleRate, 16);
+    const bool streamOk = io.writeWav (streamingOutFile, result.streaming, result.streamingRate, 24);
+    const bool cdOk     = io.writeWav (cdOutFile, result.cd, nufinish::MasterTargets::cdSampleRate, 16);
+    return streamOk && cdOk;
 }
 
 //==============================================================================
-void MainComponent::playZone (bool reference)
+// The one player. Three sources, one PLAY/STOP button, one switch:
+//   REFERENCE (tag 2) — the reference file, as-is.
+//   ORIGINAL  (tag 1) — the user's track; once a master exists it is
+//                       gain-compensated to the master's loudness, so
+//                       the ear judges tone, not volume (the A/B
+//                       loudness match this face has always done).
+//   MASTER    (tag 3) — the streaming master.
+bool MainComponent::playerSourceAvailable (int source) const
 {
-    const auto& t = reference ? refTrack : userTrack;
-    if (! t.isValid()) return;
-    const int tag = reference ? 2 : 1;
-    if (player.isPlaying() && player.getTag() == tag) { player.stop(); return; }
-    if (! reference && abMasterSide && result.ok)
-    {
-        player.setBuffer (result.streaming, 0.0);
-    }
+    return source == 0 ? refTrack.isValid()
+         : source == 1 ? userTrack.isValid()
+                       : result.ok;
+}
+
+void MainComponent::startPlayer (int positionSamples)
+{
+    if (! playerSourceAvailable (playerSource)) return;
+    const juce::AudioBuffer<float>* buf = nullptr;
+    double gainDb = 0.0;
+    int tag = 0;
+    if (playerSource == 0)      { buf = &refTrack.audio;    tag = 2; }
+    else if (playerSource == 2) { buf = &result.streaming;  tag = 3; }
     else
     {
-        // Loudness-matched A/B: when a master exists, the ORIGINAL side
-        // is gain-compensated to the master's loudness so the user
-        // judges tone, not volume.
-        double compDb = 0.0;
-        if (! reference && result.ok)
-            compDb = result.streamingAnalysis.integratedLufs - userAn.integratedLufs;
-        player.setBuffer (t.audio, compDb);
+        buf = &userTrack.audio; tag = 1;
+        if (result.ok)
+            gainDb = result.streamingAnalysis.integratedLufs - userAn.integratedLufs;
     }
+    if (buf == nullptr || buf->getNumSamples() == 0) return;
+    player.setBuffer (*buf, gainDb);
     player.setTag (tag);
+    if (positionSamples >= buf->getNumSamples()) return;   // at/past the end: stay stopped, cleanly
+    if (positionSamples > 0) player.setPositionSamples (positionSamples);
     player.play();
 }
 
-void MainComponent::playResult (bool cd)
+void MainComponent::togglePlayer()
 {
-    if (! result.ok) return;
-    const int tag = cd ? 4 : 3;
-    if (player.isPlaying() && player.getTag() == tag) { player.stop(); return; }
-    player.setBuffer (cd ? result.cd : result.streaming, 0.0);
-    player.setTag (tag);
-    player.play();
+    const int tag = player.getTag();
+    if (player.isPlaying() && tag >= 1 && tag <= 3) { player.stop(); return; }
+    startPlayer (0);
+}
+
+void MainComponent::selectPlayerSource (int source)
+{
+    // The source switch. Choosing a new source while the player is
+    // running restarts that source at the position the old one had
+    // reached — the music keeps going from the same place (clamped
+    // to the new source's end by startPlayer if it is shorter).
+    if (source == playerSource || ! playerSourceAvailable (source)) return;
+    const int tag = player.getTag();
+    const bool running = player.isPlaying() && tag >= 1 && tag <= 3;
+    const int pos = running ? player.getPositionSamples() : 0;
+    playerSource = source;
+    if (running) startPlayer (pos);
+    repaint();
+}
+
+void MainComponent::playAtFractionForShot (double fraction)
+{
+    if (! playerSourceAvailable (playerSource)) return;
+    const int len = playerSource == 0 ? refTrack.audio.getNumSamples()
+                  : playerSource == 2 ? result.streaming.getNumSamples()
+                                      : userTrack.audio.getNumSamples();
+    startPlayer ((int) (fraction * (double) len));
+    repaint();
 }
 
 void MainComponent::saveResult (bool cd)
 {
+    if (! result.ok) return;
     const auto src = cd ? cdOutFile : streamingOutFile;
-    if (! src.existsAsFile()) return;
-    chooser = std::make_unique<juce::FileChooser> ("Save master as", src, "*.wav");
+    chooser = std::make_unique<juce::FileChooser> (
+        cd ? "Save the CD master as" : "Save the streaming master as", src, "*.wav");
     auto flags = juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles
                | juce::FileBrowserComponent::warnAboutOverwriting;
-    chooser->launchAsync (flags, [src] (const juce::FileChooser& fc) {
+    chooser->launchAsync (flags, [this, cd, src] (const juce::FileChooser& fc) {
         const auto dest = fc.getResult();
-        if (dest != juce::File{}) src.copyFileTo (dest);
+        if (dest == juce::File{}) return;   // backed out — nothing to report
+        // The automatic copy beside the track IS the master, bit
+        // for bit; copy it where the user pointed. If the copy
+        // cannot be made, write the master straight from memory —
+        // and if that fails too, the face says so, plainly.
+        bool ok = dest == src || src.copyFileTo (dest);
+        if (! ok)
+            ok = io.writeWav (dest, cd ? result.cd : result.streaming,
+                              cd ? nufinish::MasterTargets::cdSampleRate : result.streamingRate,
+                              cd ? 16 : 24);
+        saveMessage = ok ? "Saved: " + dest.getFileName()
+                         : "Save failed - that file could not be written.";
+        saveMessageIsError = ! ok;
+        if (ok) dest.revealToUser();   // show the saved file in its folder
+        repaint();
     });
 }
 
@@ -503,8 +609,15 @@ void MainComponent::mouseDown (const juce::MouseEvent& e)
                      : i == 2 ? nufinish::Strength::strong : nufinish::Strength::balanced;
             repaint(); return;
         }
-    if (abPill (false).contains (p)) { abMasterSide = false; if (player.isPlaying()) playZone (false); repaint(); return; }
-    if (abPill (true).contains (p) && result.ok) { abMasterSide = true; if (player.isPlaying()) playZone (false); repaint(); return; }
+    // The one player: PLAY/STOP toggles the chosen source; the
+    // REFERENCE | ORIGINAL | MASTER switch selects it (mid-play
+    // flips keep the position — see selectPlayerSource).
+    if (playerPlayButton().contains (p)) { togglePlayer(); repaint(); return; }
+    for (int s = 0; s < 3; ++s)
+        if (playerSegment (s).contains (p)) { selectPlayerSource (s); return; }
+    // Save-as buttons (result state only).
+    if (result.ok && saveStreamingButton().contains (p)) { saveResult (false); return; }
+    if (result.ok && saveCdButton().contains (p)) { saveResult (true); return; }
     if (masterButton().contains (p) && hasBothTracks() && ! masterPending) { startMaster(); return; }
     if (userZone().contains (p)) { chooseFile (false); return; }
     if (refZone().contains (p))  { chooseFile (true);  return; }
@@ -721,6 +834,31 @@ void MainComponent::paint (juce::Graphics& g)
     drawZone (refZone(), refTrack, refAn, refPeaks, refRms, "REFERENCE TRACK", "Drop the record you love here",
               kGold, true);
 
+    // Playhead: while the player runs, a line rides the waveform
+    // of the source being heard, at the engine's live position.
+    // The MASTER is heard over YOUR TRACK's waveform — it is your
+    // track, finished (same length, same shape family). The line
+    // exists only while playing; stop or end and it is gone. (The
+    // waveform band geometry mirrors drawZone's inner rect.)
+    if (player.isPlaying() && player.getLengthSamples() > 0)
+    {
+        const int tag = player.getTag();
+        if (tag >= 1 && tag <= 3)
+        {
+            const auto z = tag == 2 ? refZone() : userZone();
+            const bool tall = z.getHeight() > 400;
+            const auto inner = z.reduced (26, 0).withY (z.getY() + (tall ? 84 : 62))
+                                                .withHeight (tall ? 250 : 152);
+            const double frac = juce::jlimit (0.0, 1.0,
+                (double) player.getPositionSamples() / (double) player.getLengthSamples());
+            const float x = (float) inner.getX() + (float) (frac * (double) inner.getWidth());
+            g.setColour (kGoldLight.withAlpha (0.25f));
+            g.fillRect (x - 3.0f, (float) inner.getY(), 7.0f, (float) inner.getHeight());
+            g.setColour (juce::Colour (0xfffff3c0).withAlpha (0.95f));
+            g.fillRect (x - 1.0f, (float) inner.getY(), 2.0f, (float) inner.getHeight());
+        }
+    }
+
     // Arrow badge between the zones: polished bronze (dim when no
     // report yet, full gold gradient once the pairing is read).
     {
@@ -784,6 +922,29 @@ void MainComponent::paint (juce::Graphics& g)
                 g.drawText (mark + "  " + chased[i], juce::Rectangle<int> { panel.getX() + 812, panel.getY() + rowStart + i * rowStep, 380, 22 }, juce::Justification::left, false);
             for (int i = 0; i < 3; ++i)
                 g.drawText (mark + "  " + leftAlone[i], juce::Rectangle<int> { panel.getX() + 1312, panel.getY() + rowStart + i * rowStep, 420, 22 }, juce::Justification::left, false);
+            if (result.ok)
+            {
+                // The middle band of the panel (empty in the stills):
+                // where the automatic masters live, in plain words —
+                // and, after a SAVE press, its outcome instead,
+                // success or failure, never silence.
+                const auto band = juce::Rectangle<int> { panel.getX() + 380, panel.getY(), 400, panel.getHeight() };
+                if (saveMessage.isNotEmpty())
+                {
+                    g.setColour (saveMessageIsError ? juce::Colour (0xffe08a7a) : kCream);
+                    g.setFont (sans (18.0f, true));
+                    g.drawFittedText (saveMessage, band.reduced (6, 0), juce::Justification::centred, 3, 1.0f);
+                }
+                else
+                {
+                    g.setColour (kCream.withAlpha (0.85f));
+                    g.setFont (sans (17.0f));
+                    g.drawText ("Your masters are saved in the",
+                                band.withY (panel.getCentreY() - 26).withHeight (24), juce::Justification::centred, false);
+                    g.drawText ("NuFinish Masters folder beside your track.",
+                                band.withY (panel.getCentreY() + 2).withHeight (24), juce::Justification::centred, false);
+                }
+            }
         }
         else
         {
@@ -1049,7 +1210,8 @@ void MainComponent::paint (juce::Graphics& g)
     g.setFont (sans (25.0f, true));
     g.drawText ("MATCH STRENGTH", juce::Rectangle<int> { 175, 905, 530, 30 }, juce::Justification::centred, false);
     g.drawText ("TARGET", juce::Rectangle<int> { 830, 905, 390, 30 }, juce::Justification::centred, false);
-    g.drawText ("A/B LISTEN", juce::Rectangle<int> { 1498, 905, 375, 30 }, juce::Justification::centred, false);
+    g.setColour ((userTrack.isValid() || refTrack.isValid() || result.ok) ? kCream : kDim);
+    g.drawText ("A/B LISTEN", juce::Rectangle<int> { 1250, 905, 623, 30 }, juce::Justification::centred, false);
     const char* strengths[] = { "GENTLE", "BALANCED", "STRONG" };
     for (int i = 0; i < 3; ++i)
     {
@@ -1067,10 +1229,38 @@ void MainComponent::paint (juce::Graphics& g)
     }
     drawPill (g, { 845, 940, 180, 48 }, "STREAMING", controlsLive, ! controlsLive, sans (22.0f, true));
     drawPill (g, { 1045, 940, 180, 48 }, "CD", controlsLive, ! controlsLive, sans (22.0f, true));
-    // A/B: the standing choice is MASTER (approved loaded still); it
-    // lights as soon as the pairing is read, ORIGINAL stays dark.
-    drawPill (g, abPill (false), "ORIGINAL", controlsLive && ! abMasterSide, ! controlsLive, sans (22.0f, true));
-    drawPill (g, abPill (true),  "MASTER",   controlsLive && abMasterSide,  ! controlsLive, sans (22.0f, true));
+    // The one player: PLAY/STOP plus the REFERENCE | ORIGINAL |
+    // MASTER source switch. A source lights only when it exists
+    // (MASTER waits for a master); the chosen source shows
+    // selected, and flipping the switch mid-play keeps the music
+    // going from the same position on the new source.
+    {
+        const bool playerLive = userTrack.isValid() || refTrack.isValid() || result.ok;
+        const int tag = player.getTag();
+        drawPlayButton (g, playerPlayButton(), "PLAY", playerSourceAvailable (playerSource),
+                        player.isPlaying() && tag >= 1 && tag <= 3);
+        const auto sw = juce::Rectangle<int> (1374, 940, 499, 48);
+        g.setColour (juce::Colour (0xff11141a));
+        g.fillRoundedRectangle (sw.toFloat(), 24.0f);
+        g.setColour (playerLive ? kGoldDeep : kDim.withAlpha (0.5f));
+        g.drawRoundedRectangle (sw.toFloat(), 24.0f, 1.4f);
+        const char* sourceNames[] = { "REFERENCE", "ORIGINAL", "MASTER" };
+        for (int s = 0; s < 3; ++s)
+        {
+            const auto seg = playerSegment (s);
+            const bool avail = playerSourceAvailable (s);
+            if (s == playerSource && avail)
+            {
+                drawPill (g, seg, sourceNames[s], true, false, sans (19.0f, true));
+            }
+            else
+            {
+                g.setColour (avail ? kCream : kDim.withAlpha (0.55f));
+                g.setFont (sans (19.0f, true));
+                g.drawText (sourceNames[s], seg, juce::Justification::centred, false);
+            }
+        }
+    }
 
     // MASTER IT (or progress).
     {
@@ -1109,6 +1299,16 @@ void MainComponent::paint (juce::Graphics& g)
         {
             drawPill (g, btn, "MASTER IT", hasBothTracks() && ! masterPending, ! hasBothTracks(), sans (28.0f, true));
         }
+    }
+
+    // Save-as, flanking MASTER IT: the masters are already written
+    // beside the track automatically (the report panel says where);
+    // these write either master wherever the user chooses instead.
+    // Shown once a master exists.
+    if (result.ok)
+    {
+        drawPill (g, saveStreamingButton(), "SAVE STREAMING MASTER", true, false, sans (22.0f, true));
+        drawPill (g, saveCdButton(), "SAVE CD MASTER", true, false, sans (22.0f, true));
     }
 
     // Honest line inside the plate; the footer line sits BELOW the

@@ -41,6 +41,7 @@ public:
     void clearProgressForShot() { masterPending = false; masterProgress = 0.0; }
     bool performUndoDuke();
     void engageDukeForShot() { dukeSelected = true; repaint(); }
+    void playAtFractionForShot (double fraction);
     bool hasBothTracks() const { return userTrack.isValid() && refTrack.isValid(); }
     bool hasResult() const { return result.ok; }
     juce::String gradeText() const { return report.gradeText; }
@@ -52,11 +53,13 @@ private:
     void finishLoadIfReady();
     void startMaster();
     void finishMasterIfReady();
-    void writeResultsToDisk();
+    bool writeResultsToDisk();
     void computePeaks (const nufinish::DecodedTrack& t, std::vector<float>& out,
                        std::vector<float>& outRms) const;
-    void playZone (bool reference);
-    void playResult (bool cd);
+    void togglePlayer();
+    void startPlayer (int positionSamples);
+    void selectPlayerSource (int source);
+    bool playerSourceAvailable (int source) const;
     void saveResult (bool cd);
 
     // Layout (design coordinates, 2048x1152), banded as in the
@@ -74,7 +77,15 @@ private:
                                                                      : juce::Rectangle<int> { 150, 782, 1748, 116 }; }
     juce::Rectangle<int> masterButton() const { return { 774, 995, 500, 57 }; }
     juce::Rectangle<int> strengthPill (int i) const { return { 175 + i * 185, 940, 165, 48 }; }
-    juce::Rectangle<int> abPill (bool master) const { return { master ? 1693 : 1498, 940, 180, 48 }; }
+    // The one player (where the A/B LISTEN pills used to sit, grown
+    // left into the empty stretch of the control row): a PLAY/STOP
+    // button plus the REFERENCE | ORIGINAL | MASTER source switch.
+    // Sources: 0 = REFERENCE, 1 = ORIGINAL, 2 = MASTER.
+    juce::Rectangle<int> playerPlayButton() const { return { 1250, 940, 110, 48 }; }
+    juce::Rectangle<int> playerSegment (int source) const { return { 1374 + source * 166, 940, source == 2 ? 167 : 166, 48 }; }
+    // Save-as buttons, flanking MASTER IT on its row (result state).
+    juce::Rectangle<int> saveStreamingButton() const { return { 150, 999, 564, 48 }; }
+    juce::Rectangle<int> saveCdButton() const { return { 1334, 999, 564, 48 }; }
     juce::Rectangle<int> dukeButton() const { const auto p = dukePanel(); return { p.getX() + 1090, p.getY() + 14, 560, 56 }; }
     juce::Rectangle<int> dukeUndoButton() const { const auto p = dukePanel(); return { p.getX() + 1245, p.getY() + 148, 330, 36 }; }
 
@@ -87,11 +98,14 @@ private:
     juce::String userError, refError;
 
     nufinish::Strength strength = nufinish::Strength::balanced;
-    bool abMasterSide = true;    // standing choice: MASTER (approved still)
+    int playerSource = 1;        // the player's chosen source: 0 REFERENCE, 1 ORIGINAL, 2 MASTER
+    bool fastRepaint = false;    // 30 Hz timer while the player runs (smooth playhead)
     bool dukeSelected = false;   // LET DUKE TAKE THE MASTER was pressed
 
     nufinish::MasterResult result;
     juce::File streamingOutFile, cdOutFile;
+    juce::String saveMessage;   // outcome of the last SAVE press, shown on the face
+    bool saveMessageIsError = false;
 
     // Background work.
     struct LoadJob { bool reference; nufinish::DecodedTrack track; nufinish::TrackAnalysis an; juce::String error; };
